@@ -45,6 +45,12 @@ class BaoLiveApiClient {
   String _passkey = '';
   final HttpClient _http = _newClient();
 
+  /// Shorter connect budget for the alternate endpoints tried after the
+  /// user-typed one fails, so a wrong guess does not stall the login page.
+  final HttpClient _probeClient = _newClient(
+    connectTimeout: const Duration(milliseconds: 2500),
+  );
+
   /// Stock `biliLive-tools` HTTP API port.
   static const int defaultPort = 18010;
 
@@ -100,7 +106,8 @@ class BaoLiveApiClient {
   }
 
   /// Exact replica of `Login/index.vue` `commonApi.versionTest(api, key)`,
-  /// plus a fallback probe for custom ports.
+  /// plus fallbacks for custom ports, scheme and the `/api` reverse-proxy
+  /// prefix used by the bundled fullstack image.
   Future<VersionCheckResult> testConnection({
     required String hostInput,
     required String keyInput,
@@ -116,15 +123,43 @@ class BaoLiveApiClient {
       throw const ApiEndpointException('服务器地址格式有误');
     }
 
-    try {
-      return await _probeVersion(uri, normalized, key);
-    } on ApiEndpointException catch (e) {
-      if (!e.retryable) rethrow;
-      final candidates = _alternateUris(uri);
-      final alt = await _probeAlternates(candidates, key);
-      if (alt != null) return alt;
-      throw ApiEndpointException('${e.message}；http/https 与 13000 端口都已尝试');
+    // Order: what the user typed (with and without `/api`), then the other
+    // scheme / alternate ports, each also tried with the `/api` prefix.
+    final bases = <String>[
+      normalized,
+      for (final alt in _alternateUris(uri)) _label(alt),
+    ];
+
+    ApiEndpointException? firstError;
+    for (var i = 0; i < bases.length; i++) {
+      for (final suffix in const ['', '/api']) {
+        final base = '${bases[i]}$suffix';
+        final candidate = Uri.tryParse('$base/common/version');
+        if (candidate == null || !candidate.hasAuthority) continue;
+        try {
+          return await _probeVersion(
+            candidate,
+            base,
+            key,
+            client: i == 0 ? null : _probeClient,
+            timeout: i == 0
+                ? const Duration(seconds: 8)
+                : const Duration(milliseconds: 3500),
+          );
+        } on ApiAuthException {
+          // Endpoint confirmed, password wrong: that is the real answer.
+          rethrow;
+        } on ApiEndpointException catch (e) {
+          firstError ??= e;
+        } catch (_) {
+          // Transport noise on one candidate must not abort the sweep.
+        }
+      }
     }
+
+    throw ApiEndpointException(
+      '${firstError?.message ?? '无法连接服务器'}；http/https、13000 与 /api 前缀均已尝试',
+    );
   }
 
   Future<VersionCheckResult> _probeVersion(
@@ -149,7 +184,13 @@ class BaoLiveApiClient {
       }
       if (body.contains('id="app"') || body.contains('<!DOCTYPE html')) {
         throw const ApiEndpointException(
-          '这个端口返回的是网页页面，不是 API 端口（默认 18010）',
+          '这个端口是网页端：网页端后面加 /api，或改用 API 端口 18010',
+          retryable: true,
+        );
+      }
+      if (res.statusCode == 404) {
+        throw const ApiEndpointException(
+          '没有 /common/version 接口，这个地址不是 biliLive-tools API',
           retryable: true,
         );
       }
@@ -213,41 +254,6 @@ class BaoLiveApiClient {
   }
 
   static String _label(Uri uri) => '${uri.scheme}://${uri.host}:${uri.port}';
-
-  /// Probes [candidates] in order and returns the first endpoint that answers
-  /// like a biliLive-tools backend. `null` when none of them does.
-  Future<VersionCheckResult?> _probeAlternates(
-    List<Uri> candidates,
-    String key,
-  ) async {
-    if (candidates.isEmpty) return null;
-    final client = _newClient(
-      connectTimeout: const Duration(milliseconds: 2500),
-    );
-    try {
-      for (final candidate in candidates) {
-        try {
-          return await _probeVersion(
-            candidate,
-            _label(candidate),
-            key,
-            client: client,
-            timeout: const Duration(milliseconds: 3500),
-          );
-        } on ApiAuthException {
-          // Right endpoint, wrong password: surface it instead of hiding it.
-          rethrow;
-        } on ApiEndpointException {
-          continue;
-        } catch (_) {
-          continue;
-        }
-      }
-    } finally {
-      client.close(force: true);
-    }
-    return null;
-  }
 
   Future<dynamic> _request(
     String method,

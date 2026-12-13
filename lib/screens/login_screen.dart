@@ -76,7 +76,7 @@ class _LoginScreenState extends State<LoginScreen> {
       _keyCtrl.text.trim().isNotEmpty;
 
   String _shortHostError(String msg) {
-    if (msg.contains('网页')) return '这是网页端口，不是 API 端口';
+    if (msg.contains('网页')) return '这是网页端，地址后加 /api 或改用 18010';
     if (msg.contains('拒绝')) return '端口拒绝连接，服务没监听或没放行';
     if (msg.contains('不可达')) return '网络不可达，查公网 IP 与端口转发';
     if (msg.contains('TLS') || msg.contains('证书')) return 'TLS 证书校验失败';
