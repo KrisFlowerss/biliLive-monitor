@@ -12,8 +12,13 @@ class ApiAuthException implements Exception {
 }
 
 class ApiEndpointException implements Exception {
-  const ApiEndpointException(this.message);
+  const ApiEndpointException(this.message, {this.retryable = false});
   final String message;
+
+  /// True for transport-level failures (closed port, timeout, wrong service
+  /// type) where probing another port may still reach the same backend.
+  final bool retryable;
+
   @override
   String toString() => message;
 }
@@ -41,6 +46,13 @@ class BaoLiveApiClient {
   final HttpClient _http = HttpClient()
     ..connectionTimeout = const Duration(seconds: 8);
 
+  /// Stock `biliLive-tools` HTTP API port.
+  static const int defaultPort = 18010;
+
+  /// Ports probed when the default one refuses the connection, so a backend
+  /// moved to a custom port still works from a bare-IP address.
+  static const List<int> fallbackPorts = [13000];
+
   String get baseUrl => _baseUrl;
   String get passkey => _passkey;
   bool get isConfigured => _baseUrl.isNotEmpty && _passkey.isNotEmpty;
@@ -60,9 +72,10 @@ class BaoLiveApiClient {
       s = s.substring(0, s.length - 1);
     }
     // Bare IPv4 without a port: biliLive-tools listens on 18010 by default.
+    // An explicit port (e.g. `:13000`) is always kept as typed.
     final m = RegExp(r'^http://(\d{1,3}(?:\.\d{1,3}){3})(/.*)?$').firstMatch(s);
     if (m != null) {
-      s = 'http://${m.group(1)}:18010${m.group(2) ?? ''}';
+      s = 'http://${m.group(1)}:$defaultPort${m.group(2) ?? ''}';
     }
     return s;
   }
@@ -72,10 +85,13 @@ class BaoLiveApiClient {
     final t = raw.trim();
     if (t.startsWith('https://')) return '';
     final s = t.replaceFirst('http://', '');
-    return RegExp(r'^\d{1,3}(?:\.\d{1,3}){3}$').hasMatch(s) ? ':18010' : '';
+    return RegExp(r'^\d{1,3}(?:\.\d{1,3}){3}$').hasMatch(s)
+        ? ':$defaultPort'
+        : '';
   }
 
-  /// Exact replica of `Login/index.vue` `commonApi.versionTest(api, key)`.
+  /// Exact replica of `Login/index.vue` `commonApi.versionTest(api, key)`,
+  /// plus a fallback probe for custom ports.
   Future<VersionCheckResult> testConnection({
     required String hostInput,
     required String keyInput,
@@ -91,23 +107,41 @@ class BaoLiveApiClient {
       throw const ApiEndpointException('服务器地址格式有误');
     }
 
+    try {
+      return await _probeVersion(uri, normalized, key);
+    } on ApiEndpointException catch (e) {
+      if (!e.retryable) rethrow;
+      final alt = await _probeFallbackPorts(uri, key);
+      if (alt != null) return alt;
+      rethrow;
+    }
+  }
+
+  Future<VersionCheckResult> _probeVersion(
+    Uri uri,
+    String normalized,
+    String key, {
+    HttpClient? client,
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final http = client ?? _http;
     final sw = Stopwatch()..start();
     try {
-      final req = await _http.getUrl(uri);
+      final req = await http.getUrl(uri);
       req.headers.set('Authorization', key);
       req.headers.set('Accept', 'application/json, text/plain, */*');
-      final res = await req.close().timeout(const Duration(seconds: 8));
-      final body = await res
-          .transform(utf8.decoder)
-          .join()
-          .timeout(const Duration(seconds: 8));
+      final res = await req.close().timeout(timeout);
+      final body = await res.transform(utf8.decoder).join().timeout(timeout);
       sw.stop();
 
       if (res.statusCode == 401 || res.statusCode == 403) {
         throw const ApiAuthException('访问密码不对');
       }
       if (body.contains('id="app"') || body.contains('<!DOCTYPE html')) {
-        throw const ApiEndpointException('请填写 18010 接口地址，勿填 3000 网页端口');
+        throw const ApiEndpointException(
+          '这个端口返回的是网页页面，不是 API 端口（默认 18010）',
+          retryable: true,
+        );
       }
       if (res.statusCode < 200 || res.statusCode >= 300) {
         throw ApiEndpointException('服务器返回异常 (${res.statusCode})');
@@ -127,10 +161,51 @@ class BaoLiveApiClient {
     } on ApiEndpointException {
       rethrow;
     } on TimeoutException {
-      throw const ApiEndpointException('连接超时');
+      throw const ApiEndpointException('连接超时', retryable: true);
+    } on SocketException {
+      throw const ApiEndpointException(
+        '端口没有服务在监听（服务端 host 需为 0.0.0.0）',
+        retryable: true,
+      );
     } catch (_) {
-      throw const ApiEndpointException('无法连接服务器');
+      throw const ApiEndpointException('无法连接服务器', retryable: true);
     }
+  }
+
+  /// Tries [fallbackPorts] when the typed address used the default port and
+  /// nothing answered there. Returns `null` when no alternate port replies.
+  Future<VersionCheckResult?> _probeFallbackPorts(Uri uri, String key) async {
+    final tried = uri.hasPort ? uri.port : defaultPort;
+    final targets = fallbackPorts.where((p) => p != tried).toList();
+    if (targets.isEmpty) return null;
+
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(milliseconds: 1500);
+    try {
+      for (final p in targets) {
+        try {
+          final alt = uri.replace(port: p);
+          final base = '${alt.scheme}://${alt.host}:$p';
+          return await _probeVersion(
+            alt,
+            base,
+            key,
+            client: client,
+            timeout: const Duration(milliseconds: 2500),
+          );
+        } on ApiAuthException {
+          // Right port, wrong password: surface it instead of hiding it.
+          rethrow;
+        } on ApiEndpointException {
+          continue;
+        } catch (_) {
+          continue;
+        }
+      }
+    } finally {
+      client.close(force: true);
+    }
+    return null;
   }
 
   Future<dynamic> _request(

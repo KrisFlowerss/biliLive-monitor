@@ -7,6 +7,7 @@ import 'package:baolive_mobile/screens/room_detail_screen.dart';
 import 'package:baolive_mobile/screens/update_sheet.dart';
 import 'package:baolive_mobile/services/api_client.dart';
 import 'package:baolive_mobile/services/baolive_controller.dart';
+import 'package:baolive_mobile/services/lan_discovery.dart';
 import 'package:baolive_mobile/services/native_bridge.dart';
 import 'package:baolive_mobile/services/update_service.dart';
 import 'package:baolive_mobile/widgets/danmaku_barrage.dart';
@@ -163,6 +164,20 @@ void main() {
     expect(BaoLiveApiClient.portHintFor('192.168.1.10'), ':18010');
     expect(BaoLiveApiClient.portHintFor('192.168.1.10:8080'), '');
     expect(BaoLiveApiClient.portHintFor('live.example.com'), '');
+  });
+
+  test('normalizeHost keeps an explicit custom port such as 13000', () {
+    expect(
+      BaoLiveApiClient.normalizeHost('192.168.1.10:13000'),
+      'http://192.168.1.10:13000',
+    );
+    expect(
+      BaoLiveApiClient.normalizeHost('http://192.168.1.10:13000/'),
+      'http://192.168.1.10:13000',
+    );
+    // Fallback probing targets the custom port when 18010 is dead.
+    expect(BaoLiveApiClient.fallbackPorts, contains(13000));
+    expect(LanDiscovery.ports, containsAll(<int>[18010, 13000]));
   });
 
   test('kLiveUrlRegex extracts live URL from platform share text', () {

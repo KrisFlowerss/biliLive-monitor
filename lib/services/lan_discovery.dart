@@ -13,13 +13,19 @@ class LanServer {
   String get url => 'http://$host';
 }
 
-/// Finds biliLive-tools backends (port 18010) on the phone's Wi-Fi subnet.
+/// Finds biliLive-tools backends on the phone's Wi-Fi subnet.
 /// Probes every address of each private /24 the phone is on, then confirms
 /// each open port really answers like biliLive-tools (`/common/version`).
+///
+/// [ports] covers the stock HTTP port plus the ports users most often
+/// reassign it to; a server on a custom port must still be discoverable.
 class LanDiscovery {
   LanDiscovery._();
 
   static const int port = 18010;
+
+  /// Every port probed during a scan, in priority order.
+  static const List<int> ports = [18010, 13000];
 
   static bool get _isTest => Platform.environment.containsKey('FLUTTER_TEST');
 
@@ -44,21 +50,24 @@ class LanDiscovery {
 
     Future<void> probe(String ip) async {
       if (cancelled || out.isClosed) return;
-      Socket? sock;
-      try {
-        sock = await Socket.connect(ip, port, timeout: connectTimeout);
-      } catch (_) {
-        return;
-      } finally {
-        sock?.destroy();
-      }
-      if (cancelled || out.isClosed) return;
-      final server = await _confirm(ip);
-      if (server != null &&
-          seen.add(server.host) &&
-          !cancelled &&
-          !out.isClosed) {
-        out.add(server);
+      for (final p in ports) {
+        if (cancelled || out.isClosed) return;
+        Socket? sock;
+        try {
+          sock = await Socket.connect(ip, p, timeout: connectTimeout);
+        } catch (_) {
+          continue;
+        } finally {
+          sock?.destroy();
+        }
+        if (cancelled || out.isClosed) return;
+        final server = await _confirm(ip, p);
+        if (server != null &&
+            seen.add(server.host) &&
+            !cancelled &&
+            !out.isClosed) {
+          out.add(server);
+        }
       }
     }
 
@@ -111,7 +120,7 @@ class LanDiscovery {
   /// biliLive-tools answers `/common/version` with a version string, or 401
   /// when a passkey is required. A web page (3000 frontend) or anything else
   /// is ignored.
-  static Future<LanServer?> _confirm(String ip) async {
+  static Future<LanServer?> _confirm(String ip, int port) async {
     final client = HttpClient()
       ..connectionTimeout = const Duration(milliseconds: 1500);
     try {
