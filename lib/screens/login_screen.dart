@@ -77,7 +77,9 @@ class _LoginScreenState extends State<LoginScreen> {
 
   String _shortHostError(String msg) {
     if (msg.contains('网页')) return '这是网页端口，不是 API 端口';
-    if (msg.contains('监听') || msg.contains('host')) return '端口没开或只监听了本机';
+    if (msg.contains('拒绝')) return '端口拒绝连接，服务没监听或没放行';
+    if (msg.contains('不可达')) return '网络不可达，查公网 IP 与端口转发';
+    if (msg.contains('TLS') || msg.contains('证书')) return 'TLS 证书校验失败';
     if (msg.contains('格式')) return '地址格式不对';
     if (msg.contains('超时') || msg.contains('无法连接')) return '连不上服务器';
     return msg;

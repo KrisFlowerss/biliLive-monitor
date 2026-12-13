@@ -43,8 +43,7 @@ class BaoLiveApiClient {
 
   String _baseUrl = '';
   String _passkey = '';
-  final HttpClient _http = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 8);
+  final HttpClient _http = _newClient();
 
   /// Stock `biliLive-tools` HTTP API port.
   static const int defaultPort = 18010;
@@ -52,6 +51,16 @@ class BaoLiveApiClient {
   /// Ports probed when the default one refuses the connection, so a backend
   /// moved to a custom port still works from a bare-IP address.
   static const List<int> fallbackPorts = [13000];
+
+  /// Self-hosted servers are often published on a public IP behind a reverse
+  /// proxy with a self-signed certificate. The address is always typed by the
+  /// user, so an untrusted chain must not block a WAN login.
+  static HttpClient _newClient({Duration? connectTimeout}) {
+    final client = HttpClient()
+      ..connectionTimeout = connectTimeout ?? const Duration(seconds: 8);
+    client.badCertificateCallback = (_, _, _) => true;
+    return client;
+  }
 
   String get baseUrl => _baseUrl;
   String get passkey => _passkey;
@@ -111,9 +120,10 @@ class BaoLiveApiClient {
       return await _probeVersion(uri, normalized, key);
     } on ApiEndpointException catch (e) {
       if (!e.retryable) rethrow;
-      final alt = await _probeFallbackPorts(uri, key);
+      final candidates = _alternateUris(uri);
+      final alt = await _probeAlternates(candidates, key);
       if (alt != null) return alt;
-      rethrow;
+      throw ApiEndpointException('${e.message}；http/https 与 13000 端口都已尝试');
     }
   }
 
@@ -162,9 +172,15 @@ class BaoLiveApiClient {
       rethrow;
     } on TimeoutException {
       throw const ApiEndpointException('连接超时', retryable: true);
-    } on SocketException {
-      throw const ApiEndpointException(
-        '端口没有服务在监听（服务端 host 需为 0.0.0.0）',
+    } on HandshakeException {
+      throw const ApiEndpointException('TLS 握手失败（证书不被信任）', retryable: true);
+    } on SocketException catch (e) {
+      final detail = (e.osError?.message ?? e.message).toLowerCase();
+      final refused = detail.contains('refused') || detail.contains('拒绝');
+      throw ApiEndpointException(
+        refused
+            ? '端口拒绝连接（服务端 host 需 0.0.0.0，公网还要端口映射与放行）'
+            : '网络不可达（检查公网 IP、端口转发、云安全组）',
         retryable: true,
       );
     } catch (_) {
@@ -172,29 +188,54 @@ class BaoLiveApiClient {
     }
   }
 
-  /// Tries [fallbackPorts] when the typed address used the default port and
-  /// nothing answered there. Returns `null` when no alternate port replies.
-  Future<VersionCheckResult?> _probeFallbackPorts(Uri uri, String key) async {
-    final tried = uri.hasPort ? uri.port : defaultPort;
-    final targets = fallbackPorts.where((p) => p != tried).toList();
-    if (targets.isEmpty) return null;
+  /// Every endpoint worth trying when the typed one fails at transport level:
+  /// the other scheme on the same port, the same scheme on [fallbackPorts],
+  /// then both together (a WAN reverse proxy may only listen on one of them).
+  static List<Uri> _alternateUris(Uri uri) {
+    final port = uri.hasPort ? uri.port : defaultPort;
+    final otherScheme = uri.scheme == 'https' ? 'http' : 'https';
+    final seen = <String>{};
+    final out = <Uri>[];
+    void add(Uri candidate) {
+      if (seen.add(candidate.toString())) out.add(candidate);
+    }
 
-    final client = HttpClient()
-      ..connectionTimeout = const Duration(milliseconds: 1500);
+    add(uri.replace(scheme: otherScheme));
+    for (final p in fallbackPorts) {
+      if (p == port) continue;
+      add(uri.replace(port: p));
+    }
+    for (final p in fallbackPorts) {
+      if (p == port) continue;
+      add(uri.replace(scheme: otherScheme, port: p));
+    }
+    return out;
+  }
+
+  static String _label(Uri uri) => '${uri.scheme}://${uri.host}:${uri.port}';
+
+  /// Probes [candidates] in order and returns the first endpoint that answers
+  /// like a biliLive-tools backend. `null` when none of them does.
+  Future<VersionCheckResult?> _probeAlternates(
+    List<Uri> candidates,
+    String key,
+  ) async {
+    if (candidates.isEmpty) return null;
+    final client = _newClient(
+      connectTimeout: const Duration(milliseconds: 2500),
+    );
     try {
-      for (final p in targets) {
+      for (final candidate in candidates) {
         try {
-          final alt = uri.replace(port: p);
-          final base = '${alt.scheme}://${alt.host}:$p';
           return await _probeVersion(
-            alt,
-            base,
+            candidate,
+            _label(candidate),
             key,
             client: client,
-            timeout: const Duration(milliseconds: 2500),
+            timeout: const Duration(milliseconds: 3500),
           );
         } on ApiAuthException {
-          // Right port, wrong password: surface it instead of hiding it.
+          // Right endpoint, wrong password: surface it instead of hiding it.
           rethrow;
         } on ApiEndpointException {
           continue;
